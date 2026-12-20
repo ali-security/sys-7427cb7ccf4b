@@ -97,12 +97,7 @@ func parseParts(parts [][]byte, v ...interface{}) {
 }
 
 func ParsePasswdFile(path string) ([]User, error) {
-	passwd, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer passwd.Close()
-	return ParsePasswd(passwd)
+	return ParsePasswdFileFilter(path, nil)
 }
 
 func ParsePasswd(passwd io.Reader) ([]User, error) {
@@ -110,7 +105,7 @@ func ParsePasswd(passwd io.Reader) ([]User, error) {
 }
 
 func ParsePasswdFileFilter(path string, filter func(User) bool) ([]User, error) {
-	passwd, err := os.Open(path)
+	passwd, err := openUserFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -463,22 +458,20 @@ func GetAdditionalGroups(additionalGroups []string, group io.Reader) ([]int, err
 // that opens the groupPath given and gives it as an argument to
 // GetAdditionalGroups.
 func GetAdditionalGroupsPath(additionalGroups []string, groupPath string) ([]int, error) {
-	var group io.Reader
-
-	if groupFile, err := os.Open(groupPath); err == nil {
-		group = groupFile
-		defer groupFile.Close()
+	groupFile, err := openUserFile(groupPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return GetAdditionalGroups(additionalGroups, nil)
 	}
-	return GetAdditionalGroups(additionalGroups, group)
+	defer func() { _ = groupFile.Close() }()
+
+	return GetAdditionalGroups(additionalGroups, groupFile)
 }
 
 func ParseSubIDFile(path string) ([]SubID, error) {
-	subid, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer subid.Close()
-	return ParseSubID(subid)
+	return ParseSubIDFileFilter(path, nil)
 }
 
 func ParseSubID(subid io.Reader) ([]SubID, error) {
@@ -486,7 +479,7 @@ func ParseSubID(subid io.Reader) ([]SubID, error) {
 }
 
 func ParseSubIDFileFilter(path string, filter func(SubID) bool) ([]SubID, error) {
-	subid, err := os.Open(path)
+	subid, err := openUserFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -526,24 +519,28 @@ func ParseSubIDFilter(r io.Reader, filter func(SubID) bool) ([]SubID, error) {
 }
 
 func ParseIDMapFile(path string) ([]IDMap, error) {
-	r, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return ParseIDMap(r)
+	return ParseIDMapFileFilter(path, nil)
 }
 
 func ParseIDMap(r io.Reader) ([]IDMap, error) {
 	return ParseIDMapFilter(r, nil)
 }
 
+// ParseIDMapFileFilter parses ID mappings from the specified file,
+// returning only entries matching filter. A nil filter matches all entries.
+// Reads are limited to 10 MiB, but non-regular files are allowed to support
+// procfs-backed UID/GID mapping files.
 func ParseIDMapFileFilter(path string, filter func(IDMap) bool) ([]IDMap, error) {
-	r, err := os.Open(path)
+	// ID mapping files are typically procfs files, so we cannot use
+	// openUserFile's regular-file check. Enforce the read limit separately.
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
+
+	r := newLimitedFile(f)
+	defer func() { _ = r.Close() }()
+
 	return ParseIDMapFilter(r, filter)
 }
 
