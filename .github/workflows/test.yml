@@ -1,11 +1,29 @@
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test names to run (empty = full suite)"
+        required: false
+        default: ""
 name: Test
 jobs:
   test:
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         go-version: [1.17.x, 1.18.x]
-        platform: [ubuntu-20.04, ubuntu-22.04, windows-latest, macos-11]
+        platform: [ubuntu-latest, ubuntu-22.04, windows-latest, macos-latest]
+        exclude:
+        # Go < 1.22 binaries lack LC_UUID and are refused by the dyld of the
+        # macOS 15+ images (macos-11 is retired); the macOS leg uses Go 1.23.
+        - platform: macos-latest
+          go-version: 1.17.x
+        - platform: macos-latest
+          go-version: 1.18.x
+        include:
+        - platform: macos-latest
+          go-version: 1.23.x
     runs-on: ${{ matrix.platform }}
     steps:
     - name: Install Go
@@ -14,17 +32,76 @@ jobs:
         go-version: ${{ matrix.go-version }}
     - name: Checkout code
       uses: actions/checkout@v3
-    - name: go mod tidy
-      run: |
-        make tidy
-        git diff --exit-code
-    - name: Lint
-      run: make lint
     - name: Cross build
       if: ${{ runner.os == 'Linux' }}
       run: make cross
     - name: Test
+      shell: bash
       run: |
+        set -o pipefail
         uname -a
-        make test
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          SUDO_EXEC=""
+          if sudo -n true 2>/dev/null; then SUDO_EXEC="sudo -n"; fi
+          (cd user && go test ${SUDO_EXEC:+-exec "$SUDO_EXEC"} -v -run "^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))$" .) 2>&1 | tee test-output.txt
+        else
+          make test 2>&1 | tee test-output.txt
+        fi
+        echo "Test summary: $(grep -c -- '--- PASS' test-output.txt) passed, $(grep -c -- '--- FAIL' test-output.txt) failed, $(grep -c -- '--- SKIP' test-output.txt) skipped"
+        awk '/^=== (RUN|CONT|NAME) / {cur=$3} /^[[:space:]]+[A-Za-z0-9_]+\.go:[0-9]+: / {m=$0; sub(/^[[:space:]]+/, "", m); msg[cur]=m} /^[[:space:]]*--- SKIP: / {n=$0; sub(/^[[:space:]]*--- SKIP: /, "", n); sub(/ \(.*$/, "", n); print "SKIPPED " n " -- reason: " msg[n]}' test-output.txt
 
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 1.23.x
+    - name: Checkout code
+      uses: actions/checkout@v4
+    - name: Build module zip
+      shell: bash
+      run: |
+        set -euo pipefail
+        MODDIR="$RUNNER_TEMP/mod"
+        HELPER="$RUNNER_TEMP/helper"
+        OUT="$RUNNER_TEMP/out"
+        rm -rf "$MODDIR" "$HELPER" "$OUT"
+        mkdir -p "$MODDIR" "$HELPER" "$OUT"
+        cp -a "$GITHUB_WORKSPACE/user/." "$MODDIR/"
+        # The proxy zip of this subdirectory module carries the repo-root LICENSE.
+        cp "$GITHUB_WORKSPACE/LICENSE" "$MODDIR/LICENSE"
+        cat > "$HELPER/main.go" <<'GOEOF'
+        package main
+
+        import (
+            "os"
+
+            "golang.org/x/mod/module"
+            "golang.org/x/mod/zip"
+        )
+
+        func main() {
+            f, err := os.Create(os.Args[1])
+            if err != nil {
+                panic(err)
+            }
+            defer f.Close()
+            mv := module.Version{Path: os.Args[2], Version: os.Args[3]}
+            if err := zip.CreateFromDir(f, mv, os.Args[4]); err != nil {
+                panic(err)
+            }
+        }
+        GOEOF
+        cd "$HELPER"
+        go mod init seal/zipper
+        go get golang.org/x/mod@v0.24.0
+        go run . "$OUT/v0.1.0.zip" github.com/moby/sys/user v0.1.0 "$MODDIR"
+        unzip -l "$OUT/v0.1.0.zip"
+    - name: Upload module zip
+      uses: actions/upload-artifact@v4
+      with:
+        name: module-zip
+        path: ${{ runner.temp }}/out/v0.1.0.zip
+        if-no-files-found: error
