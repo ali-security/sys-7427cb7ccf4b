@@ -1,9 +1,14 @@
 package user
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,6 +101,175 @@ this is just some garbage data
 	if groups[1].Gid != 4 || groups[1].Name != "adm" || len(groups[1].List) != 3 {
 		t.Fatalf("Expected groups[1] to be 4 - adm - 3 members, got %v - %v - %v", groups[1].Gid, groups[1].Name, len(groups[1].List))
 	}
+}
+
+// TestParseGroupFileCapsReads asserts the boundary behavior of the read cap:
+// well below, ending exactly at, and past maxUserFileBytes.
+func TestParseGroupFileCapsReads(t *testing.T) {
+	beyond := []byte("\nbeyond:x:42:\n")
+
+	for _, tc := range []struct {
+		name     string
+		padBytes int
+		expGIDs  []int
+		expErr   string
+	}{
+		{
+			name:     "pad below cap, beyond is parsed",
+			padBytes: 100,
+			expGIDs:  []int{42},
+		},
+		{
+			name:     "beyond ends exactly at cap, is parsed",
+			padBytes: maxUserFileBytes - len(beyond),
+			expGIDs:  []int{42},
+		},
+		{
+			name:     "pad past cap, read errors out",
+			padBytes: maxUserFileBytes,
+			expErr:   "file exceeds",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			fileName := filepath.Join(tmpDir, "etc-group")
+
+			pattern := []byte("# padding\n")
+			pad := bytes.Repeat(pattern, (tc.padBytes+len(pattern)-1)/len(pattern))[:tc.padBytes]
+			if len(pad) > 0 && pad[len(pad)-1] != '\n' {
+				pad[len(pad)-1] = '\n'
+			}
+
+			data := append(pad, beyond...)
+			err := os.WriteFile(fileName, data, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gids, err := ParseGroupFile(fileName)
+			if tc.expErr != "" {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if !strings.Contains(err.Error(), tc.expErr) {
+					t.Fatalf("unexpected error: %s", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			haveGids := make([]int, 0, len(gids))
+			for _, g := range gids {
+				haveGids = append(haveGids, g.Gid)
+			}
+			if !reflect.DeepEqual(haveGids, tc.expGIDs) {
+				t.Fatalf("unexpected gids: got %v, want %v", gids, tc.expGIDs)
+			}
+		})
+	}
+}
+
+// TestParseGroupFileOpenErrors verifies that non-regular and missing files are rejected.
+func TestParseGroupFileOpenErrors(t *testing.T) {
+	tests := []struct {
+		doc      string
+		fileName string
+		expError error
+	}{
+		{
+			doc:      "directory",
+			fileName: t.TempDir(),
+			expError: errNotRegularFile,
+		},
+		{
+			doc:      "device",
+			fileName: "/dev/zero",
+			expError: errNotRegularFile,
+		},
+		{
+			doc:      "not found",
+			fileName: filepath.Join(t.TempDir(), "missing"),
+			expError: os.ErrNotExist,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.doc, func(t *testing.T) {
+			if tc.doc == "device" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+				t.Skip("depends on /dev/zero")
+			}
+
+			_, err := ParseGroupFile(tc.fileName)
+			if !errors.Is(err, tc.expError) {
+				t.Fatalf("expected error %v, got %v", tc.expError, err)
+			}
+		})
+	}
+}
+
+func TestParseGroupFilterDevZero(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("depends on /dev/zero")
+	}
+	dn, err := os.Open("/dev/zero")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expErr = "bufio.Scanner: token too long"
+	_, err = ParseGroupFilter(dn, nil)
+	if err == nil || !strings.Contains(err.Error(), expErr) {
+		t.Fatalf("want %q, got %v", expErr, err)
+	}
+}
+
+// TestGetExecUserPathCapsReads verifies that GetExecUserPath and
+// ParseGroupFileFilter bound how much of a user-database file is read, and
+// do not read from non-regular files.
+func TestGetExecUserPathCapsReads(t *testing.T) {
+	tmpDir := t.TempDir()
+	passwdPath := filepath.Join(tmpDir, "etc-passwd")
+	if err := os.WriteFile(passwdPath, []byte("root:x:0:0:root:/root:/bin/bash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pattern := []byte("# padding\n")
+	data := append(bytes.Repeat(pattern, maxUserFileBytes/len(pattern)+1), []byte("grp:x:1234:root\n")...)
+	groupPath := filepath.Join(tmpDir, "etc-group")
+	if err := os.WriteFile(groupPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("oversized group file", func(t *testing.T) {
+		const expErr = "file exceeds"
+		_, err := GetExecUserPath("root", nil, passwdPath, groupPath)
+		if err == nil || !strings.Contains(err.Error(), expErr) {
+			t.Fatalf("want %q, got %v", expErr, err)
+		}
+		_, err = ParseGroupFileFilter(groupPath, nil)
+		if err == nil || !strings.Contains(err.Error(), expErr) {
+			t.Fatalf("want %q, got %v", expErr, err)
+		}
+	})
+
+	t.Run("oversized passwd file", func(t *testing.T) {
+		const expErr = "file exceeds"
+		_, err := GetExecUserPath("root", nil, groupPath, passwdPath)
+		if err == nil || !strings.Contains(err.Error(), expErr) {
+			t.Fatalf("want %q, got %v", expErr, err)
+		}
+	})
+
+	t.Run("device group file", func(t *testing.T) {
+		if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+			t.Skip("depends on /dev/zero")
+		}
+		execUser, err := GetExecUserPath("root", nil, passwdPath, "/dev/zero")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if execUser.Uid != 0 || execUser.Gid != 0 || len(execUser.Sgids) != 0 {
+			t.Fatalf("unexpected user: %#v", execUser)
+		}
+	})
 }
 
 func TestValidGetExecUser(t *testing.T) {
